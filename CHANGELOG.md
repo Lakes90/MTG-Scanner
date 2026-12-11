@@ -1,5 +1,37 @@
 # Changelog
 
+## [1.2.0] – 2026-12-11 15:50
+**Kartenerkennung grundlegend überarbeitet**
+
+Geänderte Dateien: `app.js`, `index.html`, `style.css`, `sw.js`, `README.md`, `CHANGELOG.md`
+Sicherung des Stands 1.1.0: `_backup/2026-12-11_1523/`
+
+- Neue Bildaufbereitung für den Namensbalken: adaptiver Schwellwert (gleicht Lichtverlauf und farbige Balken aus),
+  automatische Erkennung heller Schrift auf dunklem Rahmen, Rahmenlinien/Kartenkanten werden entfernt und nur die
+  Schriftzeile an die Texterkennung gegeben. Größerer Ausschnitt → Verrutschen um ca. ±2 % der Kartenhöhe wird toleriert.
+- Texterkennung liest nur noch Buchstaben (Whitelist) – weniger Müllzeichen
+- Lokaler Abgleich mit allen ~35 000 Kartennamen (Scryfall-Katalog, 7 Tage gecacht) mit fehlertolerantem
+  Vergleich (Levenshtein), Teilstücke werden geprüft, Reste von Manasymbolen ignoriert
+- Automatischer Scan (Standard an, abschaltbar): liest laufend und zeigt die Karte, sobald derselbe Name
+  zweimal gelesen wurde; dieselbe Karte wird erst wieder erkannt, wenn der Balken kurz leer war
+- Deutsche Karten: Rückfall über die Scryfall-Suche; deutscher Druck wird automatisch vorausgewählt
+- Manueller Scan probiert 5 Höhenpositionen auf einem Standbild
+- „Foto wählen“ sucht die obere Bildhälfte streifenweise ab (schneller und genauer als vorher)
+- Zoom-Regler (wo vom Handy unterstützt), Tippen aufs Bild löst Fokus neu aus, Vorschau „das sieht die Erkennung“
+- Service Worker: Version 1.2.0, Kartennamen-Cache `mtg-data` bleibt bei Updates erhalten
+
+Begründung: Rückmeldung „Karten und Schrift werden nicht erkannt“.
+Getestet mit 9 Karten × 3 Schwierigkeitsstufen (gut / verrutscht+schräg / stark unscharf mit Spiegelung),
+darunter eine deutsche Karte und eine mit heller Schrift auf dunklem Rahmen, über simulierte Handykamera:
+- vorher (1.1.0): 4 von 27 richtig erkannt, 1 falsche Karte
+- nachher (1.2.0, Knopf): 21 von 27 richtig – alle 18 „gut“/„verrutscht“ richtig, bei „stark unscharf“ 3 von 9;
+  2 falsche Karten, beide nur bei stark unscharfen Bildern
+- Automatik (Videostrom mit wechselnden Karten): jede Karte genau einmal pro Auftauchen erkannt,
+  deutsche Llanowarelfen als deutscher Druck, keine Doppelerkennung
+- Foto-Import: 5 von 5 Testfotos erkannt
+- Scryfall-Anfragen: ein Wiederholversuch bei Netzfehler oder Drosselung (429); mehrsprachige Suche auf EN/DE begrenzt
+Grenzen: sehr unscharfe Bilder bleiben schwierig; nicht im echten Handy-Browser getestet.
+
 ## [1.1.0] – 2026-12-03 14:57
 **Neu: Excel-Export und -Import**
 

@@ -1,4 +1,4 @@
-/* MTG Kartenscanner – v1.1.0
+/* MTG Kartenscanner – v1.2.0
    Kamera -> Texterkennung (Tesseract.js) -> Scryfall-Suche -> lokale Sammlung */
 {
 const API = 'https://api.scryfall.com';
@@ -52,7 +52,11 @@ async function sf(path, body) {
   lastCall = Date.now();
   const opt = body ? {method: 'POST', headers: {Accept: 'application/json', 'Content-Type': 'application/json'}, body: JSON.stringify(body)}
                    : {headers: {Accept: 'application/json'}};
-  const r = await fetch(path.startsWith('http') ? path : API + path, opt);
+  let r;
+  try { r = await fetch(path.startsWith('http') ? path : API + path, opt); }
+  catch { await new Promise(res => setTimeout(res, 900)); r = await fetch(path.startsWith('http') ? path : API + path, opt).catch(() => null); }
+  if (r?.status === 429) { await new Promise(res => setTimeout(res, 1200)); r = await fetch(path.startsWith('http') ? path : API + path, opt).catch(() => null); }
+  if (!r) { const e = new Error('Scryfall nicht erreichbar'); e.status = 0; throw e; }
   const j = await r.json().catch(() => null);
   if (!r.ok) { const e = new Error(j?.details || ('HTTP ' + r.status)); e.status = r.status; throw e; }
   return j;
@@ -60,12 +64,17 @@ async function sf(path, body) {
 async function lookup(text) {
   const q = text.replace(/[^\p{L}\p{N}' ,\-]/gu, ' ').replace(/\s+/g, ' ').trim();
   if (q.length < 3) return null;
-  try { return await sf('/cards/named?fuzzy=' + encodeURIComponent(q)); } catch {}
+  // Kurze Störwörter am Rand (Reste von Rahmen/Manasymbolen) als zweite Variante weglassen
+  const w = q.split(' '); let a = 0, b = w.length;
+  while (a < b && w[a].length < 3) a++;
+  while (b > a && w[b - 1].length < 3) b--;
+  const qs = [...new Set([q, w.slice(a, b).join(' ')])].filter(x => x.length >= 3);
+  for (const x of qs) { try { return await sf('/cards/named?fuzzy=' + encodeURIComponent(x)); } catch {} }
   // Fallback: auch nicht-englische Kartennamen (z. B. deutsche Drucke) durchsuchen
-  try {
-    const r = await sf('/cards/search?include_multilingual=true&q=' + encodeURIComponent(q));
-    return r.data?.[0] || null;
-  } catch { return null; }
+  for (const x of qs.reverse()) {
+    try { const r = await sf('/cards/search?include_multilingual=true&q=' + encodeURIComponent(`${x} (lang:de or lang:en)`)); if (r.data?.[0]) return r.data[0]; } catch {}
+  }
+  return null;
 }
 async function printingsOf(card) {
   const q = `oracleid:${card.oracle_id} (lang:en or lang:de)`;
@@ -88,6 +97,89 @@ const slim = c => ({
   img: img(c, 'normal'), thumb: img(c, 'small'), uri: c.scryfall_uri, prices: c.prices || {}
 });
 
+/* ---------- Kartennamen-Katalog: lokaler, fehlertoleranter Abgleich ----------
+   Alle ~35 000 englischen Kartennamen werden einmal geladen (ca. 0,7 MB, 7 Tage gecacht).
+   Ein erkannter Text wie „Llanowar Elvcs ®@“ wird dann gegen die Liste verglichen –
+   Lesefehler und Müll von Manasymbolen fallen so kaum noch ins Gewicht. */
+const fold = s => String(s || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLowerCase()
+  .replace(/ß/g, 'ss').replace(/['’`´]/g, '').replace(/[^a-z0-9]+/g, ' ').trim();
+let cat = null, catP = null;
+function loadCatalog() {
+  if (cat) return Promise.resolve(cat);
+  if (!catP) catP = (async () => {
+    const url = API + '/catalog/card-names';
+    const cache = 'caches' in self ? await caches.open('mtg-data').catch(() => null) : null;
+    const hit = cache ? await cache.match(url).catch(() => null) : null;
+    const age = Date.now() - Number(localStorage.getItem('mtg-names-ts') || 0);
+    let names = null;
+    if (hit && age < 7 * 864e5) names = (await hit.clone().json().catch(() => null))?.data;
+    if (!names) {
+      try {
+        const r = await fetch(url, {headers: {Accept: 'application/json'}});
+        if (!r.ok) throw new Error('HTTP ' + r.status);
+        if (cache) await cache.put(url, r.clone()).catch(() => {});
+        names = (await r.json()).data;
+        localStorage.setItem('mtg-names-ts', String(Date.now()));
+      } catch { if (hit) names = (await hit.json().catch(() => null))?.data; }
+    }
+    if (!names?.length) throw new Error('Kartenliste nicht verfügbar');
+    const keys = [], full = [], byLen = [];
+    const add = (k, n) => { if (k.length < 3) return; (byLen[k.length] ||= []).push(keys.length); keys.push(k); full.push(n); };
+    for (const n of names) add(fold(n), n);
+    const known = new Set(keys); // Rückseiten nur, wenn es keine eigene Karte gleichen Namens gibt
+    for (const n of names) if (n.includes(' // ')) for (const f of n.split(' // ')) if (!known.has(fold(f))) add(fold(f), n);
+    return (cat = {keys, full, byLen});
+  })().catch(e => { catP = null; throw e; });
+  return catP;
+}
+// Levenshtein-Abstand mit Abbruch, sobald er größer als max wird
+const levA = new Int32Array(256), levB = new Int32Array(256);
+function lev(a, b, max) {
+  const m = a.length, n = b.length;
+  if (Math.abs(m - n) > max || n > 250) return max + 1;
+  let prev = levA, curr = levB;
+  for (let j = 0; j <= n; j++) prev[j] = j;
+  for (let i = 1; i <= m; i++) {
+    curr[0] = i; let rowMin = i; const ai = a.charCodeAt(i - 1);
+    for (let j = 1; j <= n; j++) {
+      let v = prev[j - 1] + (ai === b.charCodeAt(j - 1) ? 0 : 1);
+      if (prev[j] + 1 < v) v = prev[j] + 1;
+      if (curr[j - 1] + 1 < v) v = curr[j - 1] + 1;
+      curr[j] = v; if (v < rowMin) rowMin = v;
+    }
+    if (rowMin > max) return max + 1;
+    const t = prev; prev = curr; curr = t;
+  }
+  return prev[n];
+}
+// Bester Kartenname zum erkannten Text. Prüft auch Teilstücke (Müll vorne/hinten wird ignoriert).
+function matchName(text) {
+  if (!cat) return null;
+  const toks = fold(text).split(' ').filter(Boolean);
+  const total = toks.join(' ').length;
+  if (total < 3) return null;
+  const content = (from, to) => toks.filter((t, x) => x >= from && x < to || t.length >= 3).join(' ').length;
+  let best = null;
+  for (let i = 0; i < Math.min(3, toks.length); i++) for (let j = toks.length; j > i; j--) {
+    const q = toks.slice(i, j).join(' ');
+    if (q.length < 3) continue;
+    const max = Math.max(1, Math.floor(q.length * 0.34));
+    for (let L = q.length - max; L <= q.length + max; L++) for (const k of cat.byLen[L] || []) {
+      const d = lev(q, cat.keys[k], max);
+      if (d > max) continue;
+      const score = 1 - d / Math.max(q.length, L);
+      const rank = score * (0.8 + 0.2 * q.length / total);
+      if (!best || rank > best.rank) best = {name: cat.full[k], score, rank, q, len: q.length, cov: q.length / content(i, j)};
+    }
+  }
+  return best;
+}
+// Wie sicher ist ein Treffer? (kurze Namen brauchen exakte Übereinstimmung)
+const strong = m => m && m.cov >= 0.72 && (m.len >= 6 ? m.score >= 0.86 : m.score === 1 && m.len >= 3);
+const weak = m => m && m.cov >= 0.6 && (m.len >= 6 ? m.score >= 0.78 : m.len >= 4 && m.score >= 0.75);
+// Taugt ein gelesener Text für die Scryfall-Suche? (sonst liefert die unscharfe Suche Zufallstreffer)
+const plausible = x => x.conf >= 45 && /[a-z]{4}/.test(fold(x.text));
+
 /* ---------- Kamera ---------- */
 const video = $('#video');
 let stream = null, track = null, torchOn = false;
@@ -95,19 +187,30 @@ async function startCam() {
   if (!navigator.mediaDevices?.getUserMedia) { $('#camHint').textContent = 'Live-Kamera nicht verfügbar – nutze „Foto wählen“.'; return; }
   if (stream) return;
   try {
-    stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: {ideal: 'environment'}, width: {ideal: 1920}, height: {ideal: 1080}}});
+    stream = await navigator.mediaDevices.getUserMedia({audio: false, video: {facingMode: {ideal: 'environment'}, width: {ideal: 1920}, height: {ideal: 1440}}});
     video.srcObject = stream; await video.play().catch(() => {});
     track = stream.getVideoTracks()[0];
     try { await track.applyConstraints({advanced: [{focusMode: 'continuous'}]}); } catch {}
     const caps = track.getCapabilities?.() || {};
     $('#btnTorch').hidden = !caps.torch;
+    // Zoom: Karte etwas weiter weg halten → Handy kann scharf stellen
+    if (caps.zoom && caps.zoom.max > caps.zoom.min) {
+      const z = $('#zoomIn'), saved = parseFloat(localStorage.getItem('mtg-zoom'));
+      Object.assign(z, {min: caps.zoom.min, max: Math.min(caps.zoom.max, 5), step: caps.zoom.step || 0.1});
+      z.value = isNaN(saved) ? Math.min(Math.max(1.5, caps.zoom.min), caps.zoom.max) : saved;
+      $('#zoomBox').hidden = false;
+      setZoom(+z.value);
+    }
     $('#camHint').textContent = '';
+    runAuto();
   } catch {
     stream = null;
     $('#camHint').textContent = 'Kein Kamerazugriff – Berechtigung erlauben oder „Foto wählen“ nutzen.';
   }
 }
-function stopCam() { stream?.getTracks().forEach(t => t.stop()); stream = null; track = null; }
+function stopCam() { stream?.getTracks().forEach(t => t.stop()); stream = null; track = null; torchOn = false; }
+const setZoom = z => track?.applyConstraints({advanced: [{zoom: z}]}).catch(() => {});
+$('#zoomIn').addEventListener('input', e => { setZoom(+e.target.value); localStorage.setItem('mtg-zoom', e.target.value); });
 document.addEventListener('visibilitychange', () => {
   if (document.hidden) stopCam(); else if ($('#tab-scan').classList.contains('on')) startCam();
 });
@@ -115,44 +218,120 @@ $('#btnTorch').addEventListener('click', async () => {
   torchOn = !torchOn;
   try { await track.applyConstraints({advanced: [{torch: torchOn}]}); } catch { toast('Licht nicht steuerbar'); }
 });
+// Tippen aufs Bild: Fokus neu auslösen (wo unterstützt)
+$('#cam').addEventListener('click', async () => {
+  if (!track) return;
+  try { await track.applyConstraints({advanced: [{focusMode: 'single-shot'}]}); await track.applyConstraints({advanced: [{focusMode: 'continuous'}]}); } catch {}
+});
 
-// Bereich des Namensbalkens aus dem Video ausschneiden (object-fit: cover beachten)
-function grabNameBar() {
+/* ---------- Bildaufbereitung ---------- */
+// Lage des Namensbalkens im Videobild (object-fit: cover beachten). off verschiebt senkrecht (in Balkenhöhen).
+function barRect(off = 0) {
   const vw = video.videoWidth, vh = video.videoHeight;
   if (!vw) return null;
   const vr = video.getBoundingClientRect(), br = $('.namebar').getBoundingClientRect();
   const s = Math.max(vr.width / vw, vr.height / vh);
   const ox = (vr.width - vw * s) / 2, oy = (vr.height - vh * s) / 2;
-  const padY = br.height * 0.35;
-  const sx = (br.left - vr.left - ox) / s, sy = (br.top - vr.top - oy - padY) / s;
-  const sw = br.width / s, sh = (br.height + 2 * padY) / s;
-  return prep(video, sx, sy, sw, sh);
+  const padY = br.height * 0.6, padX = br.width * 0.02;
+  return {
+    x: (br.left - vr.left - ox - padX) / s, y: (br.top - vr.top - oy - padY + off * br.height) / s,
+    w: (br.width + 2 * padX) / s, h: (br.height + 2 * padY) / s
+  };
 }
-// Zuschneiden, vergrößern, Graustufen + Kontrast
-function prep(src, sx, sy, sw, sh) {
-  const scale = Math.min(4, Math.max(1, 1400 / sw));
-  const c = document.createElement('canvas');
-  c.width = Math.round(sw * scale); c.height = Math.round(sh * scale);
+// Zusammenhängende Flächen einer Maske finden und die Schriftzeile heraussuchen
+function lineInfo(mask, w, hh) {
+  const lab = new Int32Array(w * hh), comps = [], stack = new Int32Array(w * hh);
+  for (let s = 0; s < w * hh; s++) {
+    if (!mask[s] || lab[s]) continue;
+    const id = comps.length + 1; let sp = 0, x0 = w, x1 = 0, y0 = hh, y1 = 0, area = 0;
+    stack[sp++] = s; lab[s] = id;
+    while (sp) {
+      const i = stack[--sp], x = i % w, y = (i - x) / w; area++;
+      if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const nx = x + dx, ny = y + dy;
+        if (nx < 0 || ny < 0 || nx >= w || ny >= hh) continue;
+        const j = ny * w + nx;
+        if (mask[j] && !lab[j]) { lab[j] = id; stack[sp++] = j; }
+      }
+    }
+    comps.push({x0, x1, y0, y1, w: x1 - x0 + 1, h: y1 - y0 + 1, area});
+  }
+  // Buchstabenähnlich: passende Höhe, berührt nicht Ober-/Unterkante, nicht extrem breit
+  let let_ = comps.filter(c => c.h >= 0.07 * hh && c.h <= 0.5 * hh && c.y0 > 0 && c.y1 < hh - 1 && c.w <= 8 * c.h && c.area >= c.h);
+  if (!let_.length) return {score: 0};
+  const med = a => a.slice().sort((p, q) => p - q)[a.length >> 1];
+  const mh = med(let_.map(c => c.h)), mc = med(let_.map(c => (c.y0 + c.y1) / 2));
+  let_ = let_.filter(c => Math.abs((c.y0 + c.y1) / 2 - mc) < 0.5 * mh && c.h >= 0.5 * mh && c.h <= 1.7 * mh);
+  if (!let_.length) return {score: 0};
+  const y0 = Math.max(0, Math.round(Math.min(...let_.map(c => c.y0)) - 0.35 * mh));
+  const y1 = Math.min(hh - 1, Math.round(Math.max(...let_.map(c => c.y1)) + 0.35 * mh));
+  const x0 = Math.max(0, Math.round(Math.min(...let_.map(c => c.x0)) - mh));
+  const x1 = Math.min(w - 1, Math.round(Math.max(...let_.map(c => c.x1)) + mh));
+  const keep = new Uint8Array(comps.length + 1);
+  comps.forEach((c, i) => { if (c.y0 >= y0 && c.y1 <= y1 && c.x0 >= x0 && c.x1 <= x1 && c.h <= 1.7 * mh && c.area >= 3) keep[i + 1] = 1; });
+  return {score: let_.length, lab, keep, x0, x1, y0, y1, mh};
+}
+// Ausschnitt des Namensbalkens → saubere Schriftzeile (schwarz auf weiß), oder null wenn keine Schrift zu sehen ist.
+// Gleicht Lichtverlauf aus, erkennt helle Schrift auf dunklem Grund selbst und entfernt Rahmenlinien/Kanten.
+function prepLine(src, r, mode = 'gray', targetH = 200) {
+  const scale = Math.min(6, Math.max(0.25, targetH / r.h));
+  const w = Math.max(16, Math.round(r.w * scale)), hh = Math.max(16, Math.round(r.h * scale)), n = w * hh;
+  const c = document.createElement('canvas'); c.width = w; c.height = hh;
   const g = c.getContext('2d', {willReadFrequently: true});
-  g.drawImage(src, sx, sy, sw, sh, 0, 0, c.width, c.height);
-  const d = g.getImageData(0, 0, c.width, c.height), p = d.data;
-  let lo = 255, hi = 0;
-  for (let i = 0; i < p.length; i += 4) { const y = .299 * p[i] + .587 * p[i + 1] + .114 * p[i + 2]; p[i] = y; if (y < lo) lo = y; if (y > hi) hi = y; }
-  const k = 255 / Math.max(1, hi - lo);
-  for (let i = 0; i < p.length; i += 4) { const y = (p[i] - lo) * k; p[i] = p[i + 1] = p[i + 2] = y; }
-  g.putImageData(d, 0, 0);
-  return c;
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, r.x, r.y, r.w, r.h, 0, 0, w, hh);
+  const p = g.getImageData(0, 0, w, hh).data, gray = new Float32Array(n);
+  for (let i = 0; i < n; i++) gray[i] = 0.299 * p[4 * i] + 0.587 * p[4 * i + 1] + 0.114 * p[4 * i + 2];
+  const W1 = w + 1, I = new Float64Array(W1 * (hh + 1));
+  for (let y = 0; y < hh; y++) { let row = 0; for (let x = 0; x < w; x++) { row += gray[y * w + x]; I[(y + 1) * W1 + x + 1] = I[y * W1 + x + 1] + row; } }
+  const rad = Math.max(6, Math.round(hh * 0.25)), T = 0.15;
+  const mean = new Float32Array(n), dk = new Uint8Array(n), bt = new Uint8Array(n);
+  for (let y = 0; y < hh; y++) {
+    const y0 = Math.max(0, y - rad), y1 = Math.min(hh, y + rad + 1);
+    for (let x = 0; x < w; x++) {
+      const x0 = Math.max(0, x - rad), x1 = Math.min(w, x + rad + 1), i = y * w + x;
+      const m = (I[y1 * W1 + x1] - I[y0 * W1 + x1] - I[y1 * W1 + x0] + I[y0 * W1 + x0]) / ((x1 - x0) * (y1 - y0));
+      mean[i] = m; dk[i] = gray[i] < m * (1 - T) ? 1 : 0; bt[i] = 255 - gray[i] < (255 - m) * (1 - T) ? 1 : 0;
+    }
+  }
+  const A = lineInfo(dk, w, hh), B = lineInfo(bt, w, hh);
+  const inv = B.score > A.score, L = inv ? B : A;
+  if (L.score < 2) return null;
+  const P = Math.round(L.mh * 0.8), ow = L.x1 - L.x0 + 1, oh = L.y1 - L.y0 + 1;
+  const o = document.createElement('canvas'); o.width = ow + 2 * P; o.height = oh + 2 * P;
+  const og = o.getContext('2d', {willReadFrequently: true});
+  og.fillStyle = '#fff'; og.fillRect(0, 0, o.width, o.height);
+  const od = og.getImageData(P, P, ow, oh), q = od.data;
+  const near = (x, y) => { // Pixel gehört zu (oder liegt direkt neben) einem behaltenen Zeichen
+    for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+      const nx = x + dx, ny = y + dy;
+      if (nx >= 0 && ny >= 0 && nx < w && ny < hh && L.keep[L.lab[ny * w + nx]]) return true;
+    }
+    return false;
+  };
+  for (let y = 0; y < oh; y++) for (let x = 0; x < ow; x++) {
+    const sx = x + L.x0, sy = y + L.y0, i = sy * w + sx;
+    let v = 255;
+    if (mode === 'bin') v = L.keep[L.lab[i]] ? 0 : 255;
+    else if (near(sx, sy)) {
+      const gg = inv ? 255 - gray[i] : gray[i], mm = inv ? 255 - mean[i] : mean[i];
+      v = Math.max(0, Math.min(255, ((gg / Math.max(1, mm)) - 0.5) / 0.45 * 255));
+    }
+    const k = 4 * (y * ow + x); q[k] = q[k + 1] = q[k + 2] = v; q[k + 3] = 255;
+  }
+  og.putImageData(od, P, P);
+  return o;
 }
-function inverted(c) {
-  const o = document.createElement('canvas'); o.width = c.width; o.height = c.height;
-  const g = o.getContext('2d', {willReadFrequently: true}); g.drawImage(c, 0, 0);
-  const d = g.getImageData(0, 0, o.width, o.height), p = d.data;
-  for (let i = 0; i < p.length; i += 4) { p[i] = 255 - p[i]; p[i + 1] = 255 - p[i + 1]; p[i + 2] = 255 - p[i + 2]; }
-  g.putImageData(d, 0, 0); return o;
+// Kleine Vorschau: „das sieht die Erkennung“
+function peek(c) {
+  const pc = $('#peek'), g = pc.getContext('2d');
+  pc.width = c.width; pc.height = c.height; g.drawImage(c, 0, 0); pc.hidden = false;
 }
 
 /* ---------- Texterkennung ---------- */
-let worker = null, workerP = null;
+const WHITELIST = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyzÄÖÜäöüßéèêáàâíóöúûç',- ";
+let worker = null, workerP = null, psm = null;
 function getWorker() {
   if (worker) return Promise.resolve(worker);
   if (!workerP) workerP = (async () => {
@@ -160,27 +339,137 @@ function getWorker() {
     const w = await Tesseract.createWorker('eng+deu', 1, {
       logger: m => { if (m.status === 'loading language traineddata' && m.progress) status(`Sprachdaten laden … ${Math.round(m.progress * 100)} %`); }
     });
+    await w.setParameters({tessedit_char_whitelist: WHITELIST, preserve_interword_spaces: '1', user_defined_dpi: '300'});
     worker = w; return w;
   })().catch(e => { workerP = null; throw e; });
   return workerP;
 }
-async function ocr(canvas, singleLine) {
+async function ocr(canvas, mode = '7') {
   const w = await getWorker();
-  await w.setParameters({tessedit_pageseg_mode: singleLine ? '7' : '3', preserve_interword_spaces: '1'});
+  if (psm !== mode) { await w.setParameters({tessedit_pageseg_mode: mode}); psm = mode; }
   const {data} = await w.recognize(canvas);
   return data;
 }
-const cleanLine = s => s.replace(/[|_~{}\[\]<>@#$%^*=+\\"“”]/g, ' ').replace(/\s+/g, ' ').trim();
+const cleanLine = s => String(s || '').replace(/[|_~{}\[\]<>@#$%^*=+\\"“”]/g, ' ').replace(/\s+/g, ' ').trim();
 
-async function scanCanvasLine(c) {
-  const d = await ocr(c, true);
-  let text = cleanLine(d.text);
-  if (d.confidence < 55 || text.length < 3) { // helle Schrift auf dunklem Rahmen? invertiert erneut versuchen
-    const d2 = await ocr(inverted(c), true);
-    if (d2.confidence > d.confidence) text = cleanLine(d2.text);
-  }
-  return text;
+// Einen Ausschnitt lesen und mit der Kartenliste abgleichen
+async function readRect(src, r, mode = 'gray', targetH = 200) {
+  const c = prepLine(src, r, mode, targetH);
+  if (!c) return {text: '', conf: 0, match: null};
+  peek(c);
+  const d = await ocr(c, '7');
+  const text = cleanLine(d.text);
+  return {text, conf: d.confidence, match: matchName(text)};
 }
+// Standbild des Videos (damit alle Versuche dasselbe Bild nutzen)
+function snapshot() {
+  const c = document.createElement('canvas');
+  c.width = video.videoWidth; c.height = video.videoHeight;
+  c.getContext('2d').drawImage(video, 0, 0); return c;
+}
+const cardOf = async m => sf('/cards/named?exact=' + encodeURIComponent(m.name)).catch(() => lookup(m.name));
+
+/* ---------- Automatischer Scan ---------- */
+let busy = false, autoRun = false, autoOn = localStorage.getItem('mtg-auto') !== '0';
+let recent = [], blockName = null, blockUntil = 0, lastLookup = 0;
+const setBusy = v => { busy = v; $('#btnScan').disabled = v; };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const scanVisible = () => $('#tab-scan').classList.contains('on') && !document.hidden;
+$('#autoIn').checked = autoOn;
+$('#autoIn').addEventListener('change', e => {
+  autoOn = e.target.checked; localStorage.setItem('mtg-auto', autoOn ? '1' : '0');
+  if (autoOn) runAuto(); else status('Automatik aus – Karte ausrichten und „Karte scannen“ tippen.');
+});
+async function runAuto() {
+  if (autoRun) return;
+  autoRun = true;
+  const offs = [0, -0.3, 0.3];
+  let k = 0;
+  try {
+    await Promise.all([getWorker(), loadCatalog().catch(() => {})]);
+    if (autoOn && stream && !cur) status('Automatik an: Kartennamen in den gelben Balken halten …');
+    while (autoOn && stream && scanVisible() && !cur) {
+      if (busy || !video.videoWidth) { await sleep(300); continue; }
+      const t0 = performance.now();
+      const r = barRect(offs[k++ % offs.length]);
+      const res = await readRect(video, r);
+      if (cur || busy || !autoOn) break;
+      await autoDecide(res);
+      await sleep(Math.max(120, 450 - (performance.now() - t0)));
+    }
+  } catch (e) { status('Texterkennung nicht verfügbar – Internet prüfen.'); }
+  autoRun = false;
+}
+async function autoDecide({text, conf, match}) {
+  const name = strong(match) ? match.name : null;
+  recent = [...recent.slice(-3), {name, text: fold(text), conf}];
+  // Gerade bearbeitete Karte erst wieder erkennen, wenn der Balken kurz leer war,
+  // eine andere Karte auftaucht oder 12 s vergangen sind
+  if (blockName) {
+    const empty = recent.slice(-2).length === 2 && recent.slice(-2).every(x => x.text.length < 3);
+    if (empty || (name && name !== blockName) || Date.now() > blockUntil) blockName = null;
+    else { status(`Nächste Karte bitte … (zuletzt: ${blockName})`); return; }
+  }
+  if (name) {
+    const votes = recent.filter(x => x.name === name).length;
+    // Steckt der Name in einem anderen gerade erkannten Namen („Apocalypse“ ⊂ „Sheoldred, the Apocalypse“)? → abwarten
+    const longer = recent.some(x => x.name && x.name !== name && fold(x.name).includes(fold(name)));
+    if (!longer && (votes >= 2 || (match.score >= 0.95 && match.len >= 8 && match.cov >= 0.9))) return accept(match);
+    status(`Erkenne … „${text}“`);
+    return;
+  }
+  status(text.length >= 3 ? `Lese: „${text}“` : 'Kartennamen in den gelben Balken halten …');
+  // Kein englischer Name? Vielleicht deutsch: gleichen Text zweimal sauber gelesen → Scryfall fragen
+  const prev = recent[recent.length - 2];
+  if (conf >= 50 && fold(text).length >= 5 && prev && lev(prev.text, fold(text), 2) <= 2 && Date.now() - lastLookup > 2500) {
+    lastLookup = Date.now();
+    const c = await lookup(text);
+    if (c && !cur && autoOn) found(c, text);
+  }
+}
+async function accept(match) {
+  setBusy(true);
+  try {
+    const c = await cardOf(match);
+    if (c && !cur) found(c, match.q);
+  } finally { setBusy(false); }
+}
+function found(card, hint) {
+  recent = [];
+  if (navigator.vibrate) navigator.vibrate(40);
+  showResult(card, hint);
+}
+
+/* ---------- Manueller Scan (Knopf) ---------- */
+$('#btnScan').addEventListener('click', async () => {
+  if (busy) return;
+  if (!stream) { $('#photoIn').click(); return; }
+  setBusy(true);
+  try {
+    await Promise.all([getWorker(), loadCatalog().catch(() => {})]);
+    status('Lese Kartennamen …');
+    const snap = snapshot();
+    const s = snap.width / video.videoWidth;
+    let best = null; const reads = [];
+    for (const off of [0, -0.3, 0.3, -0.6, 0.6]) {
+      const r = barRect(off); if (!r) throw new Error('Kein Kamerabild');
+      const res = await readRect(snap, {x: r.x * s, y: r.y * s, w: r.w * s, h: r.h * s});
+      if (res.text) reads.push(res);
+      if (res.match && (!best || res.match.rank > best.rank)) best = res.match;
+      if (strong(best) && best.score >= 0.9) break;
+    }
+    const texts = reads.filter(plausible).sort((a, b) => b.conf - a.conf).slice(0, 3).map(x => x.text);
+    let card = strong(best) ? await cardOf(best) : null;
+    if (!card && !strong(best)) card = await identify(texts);
+    if (!card && weak(best)) card = await cardOf(best);
+    const shown = texts[0] || reads[0]?.text;
+    if (card) found(card, shown);
+    else if (strong(best)) status(`Erkannt: „${best.name}“ – Scryfall gerade nicht erreichbar. Bitte gleich nochmal versuchen.`);
+    else status(`Nicht gefunden${shown ? ` („${shown}“)` : ''}. Name in den Balken, ruhig halten, mehr Licht – oder Namen eintippen.`);
+  } catch (e) { status('Fehler: ' + e.message); }
+  setBusy(false);
+});
+// Rückfall über Scryfall (auch für deutsche Namen)
 async function identify(texts) {
   for (const t of texts) {
     if (!t || t.length < 3) continue;
@@ -190,23 +479,6 @@ async function identify(texts) {
   }
   return null;
 }
-let busy = false;
-const setBusy = v => { busy = v; $('#btnScan').disabled = v; };
-$('#btnScan').addEventListener('click', async () => {
-  if (busy) return;
-  if (!stream) { $('#photoIn').click(); return; }
-  setBusy(true);
-  try {
-    const c = grabNameBar();
-    if (!c) throw new Error('Kein Kamerabild');
-    status('Lese Kartennamen …');
-    const text = await scanCanvasLine(c);
-    const card = await identify([text, text.split(' ').slice(0, -1).join(' ')]);
-    if (card) { if (navigator.vibrate) navigator.vibrate(40); showResult(card); }
-    else status(`Nicht gefunden${text ? ` („${text}“)` : ''}. Näher ran, ruhig halten, mehr Licht – oder Namen eintippen.`);
-  } catch (e) { status('Fehler: ' + e.message); }
-  setBusy(false);
-});
 
 // Foto aus Galerie/Kamera-App
 $('#photoIn').addEventListener('change', async e => {
@@ -217,13 +489,22 @@ $('#photoIn').addEventListener('change', async e => {
     const bmp = await createImageBitmap(f, {imageOrientation: 'from-image'}).catch(async () => {
       const im = new Image(); im.src = URL.createObjectURL(f); await im.decode(); return im;
     });
+    await Promise.all([getWorker(), loadCatalog().catch(() => {})]);
     status('Lese Foto …');
-    // Oberes Drittel enthält bei einer formatfüllenden Karte den Namen
-    const top = prep(bmp, 0, 0, bmp.width, bmp.height * 0.35);
-    const d = await ocr(top, false);
-    const lines = (d.lines || []).map(l => cleanLine(l.text)).filter(t => /\p{L}{3}/u.test(t)).slice(0, 4);
-    const card = await identify(lines);
-    if (card) showResult(card);
+    const W = bmp.width, H = bmp.height;
+    // Obere 45 % in überlappenden Streifen absuchen – der Namensbalken liegt bei einer
+    // (halbwegs) formatfüllenden Karte dort. Streifen ohne Schriftzeile werden übersprungen.
+    let best = null; const lines = [];
+    for (let y = 0; y <= 0.45; y += 0.03) {
+      const res = await readRect(bmp, {x: 0, y: H * y, w: W, h: H * 0.08}, 'gray', 120);
+      if (res.text && plausible(res)) lines.push(res.text);
+      if (res.match && (!best || res.match.rank > best.rank)) best = res.match;
+      if (strong(best) && best.score >= 0.95) break;
+    }
+    let card = strong(best) ? await cardOf(best) : null;
+    if (!card) card = await identify(lines.slice(0, 4));
+    if (!card && weak(best)) card = await cardOf(best);
+    if (card) found(card, lines.join(' '));
     else status('Keine Karte erkannt. Foto möglichst formatfüllend und gerade aufnehmen – oder Namen eintippen.');
   } catch (err) { status('Fehler: ' + err.message); }
   setBusy(false);
@@ -256,7 +537,7 @@ async function manual(name) {
 
 /* ---------- Ergebnis ---------- */
 let cur = null;
-async function showResult(card) {
+async function showResult(card, hint) {
   cur = {card, prints: [card], foil: false, qty: 1, cond: CONDS[0]};
   renderResult();
   status(`Gefunden: ${card.printed_name || card.name}`);
@@ -264,9 +545,28 @@ async function showResult(card) {
   const prints = await printingsOf(card);
   if (cur?.card === card) {
     cur.prints = prints;
-    if (!prints.some(p => p.id === card.id)) cur.card = prints[0];
+    // Gelesener Text passt zu einem deutschen Kartennamen? → deutschen Druck vorauswählen
+    let de = null;
+    if (hint && card.lang === 'en') {
+      const dEn = nameDist(card.name.split(' // ')[0], hint);
+      de = prints.find(p => p.lang !== 'en' && p.printed_name && nameDist(p.printed_name, hint) < dEn) || null;
+    }
+    if (de) cur.card = de;
+    else if (!prints.some(p => p.id === card.id)) cur.card = prints[0];
     renderResult();
+    if (de) status(`Gefunden: ${de.printed_name} (deutscher Druck vorausgewählt)`);
   }
+}
+// Wie gut steht ein Name im gelesenen Text? (0 = genau, größer = mehr Lesefehler, 99 = gar nicht)
+function nameDist(name, text) {
+  const k = fold(name), t = fold(text);
+  if (t.includes(k)) return 0;
+  const max = Math.floor(k.length * 0.3); let best = 99;
+  for (let i = 0; i + k.length - max <= t.length; i++) {
+    const d = lev(k, t.slice(i, i + k.length), max);
+    if (d <= max && d < best) best = d;
+  }
+  return best;
 }
 function renderResult() {
   const r = $('#result');
@@ -301,11 +601,17 @@ function renderResult() {
       h('button', {class: 'primary big', onclick: () => {
         addCard(cur.card, cur.qty, cur.foil, cur.cond);
         toast(`${cur.qty}× ${cur.card.printed_name || cur.card.name} hinzugefügt`);
-        cur = null; renderResult(); status('Bereit für die nächste Karte.');
+        closeResult();
         window.scrollTo({top: 0, behavior: 'smooth'});
       }}, 'Zur Sammlung hinzufügen'),
-      h('button', {class: 'btn', onclick: () => { cur = null; renderResult(); status('Bereit für die nächste Karte.'); }}, 'Verwerfen'))
+      h('button', {class: 'btn', onclick: closeResult}, 'Verwerfen'))
   );
+}
+// Ergebnis schließen; dieselbe Karte erst wieder erkennen, wenn sie kurz aus dem Bild war
+function closeResult() {
+  if (cur) { blockName = cur.card.name; blockUntil = Date.now() + 12000; }
+  cur = null; renderResult(); status('Bereit für die nächste Karte.');
+  runAuto();
 }
 function addCard(c, qty, foil, cond) {
   const key = `${c.id}|${foil ? 1 : 0}|${cond}`;
@@ -704,7 +1010,8 @@ $('#impDlg').addEventListener('close', () => {
 /* ---------- Start ---------- */
 renderColl();
 startCam();
-getWorker().then(() => status('Kartennamen in den gelben Balken bringen, dann scannen.'))
+loadCatalog().catch(() => {});
+getWorker().then(() => { if (!autoRun) status('Kartennamen in den gelben Balken bringen, dann scannen.'); })
   .catch(() => status('Texterkennung konnte nicht geladen werden – Internet prüfen.'));
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js').catch(() => {});
 }

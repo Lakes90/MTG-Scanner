@@ -35,7 +35,12 @@
       <input id="photoIn" type="file" accept="image/*" capture="environment" hidden>
       <button id="btnTorch" class="btn" hidden>Licht</button>
     </div>
+    <div class="row camopts">
+      <label class="check"><input type="checkbox" id="autoIn" checked> Automatisch erkennen</label>
+      <label class="zoom" id="zoomBox" hidden>Zoom <input type="range" id="zoomIn" min="1" max="2" step="0.1" value="1"></label>
+    </div>
     <p class="status" id="status">Kartennamen in den gelben Balken bringen, dann scannen.</p>
+    <canvas id="peek" class="peek" hidden aria-hidden="true"></canvas>
 
     <form class="manual" id="manualForm" autocomplete="off">
       <input id="manualIn" type="search" placeholder="Oder Namen eintippen …" enterkeyhint="search">

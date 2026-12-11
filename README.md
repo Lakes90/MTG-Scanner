@@ -4,7 +4,9 @@ Magic-Karten mit der Handykamera scannen und die eigene Sammlung verwalten.
 Läuft im Browser, lässt sich wie eine App auf den Startbildschirm legen.
 
 ## Funktionen
-- **Live-Scan**: Kartennamen in den gelben Balken halten → „Karte scannen“
+- **Live-Scan mit Automatik**: Kartennamen in den gelben Balken halten – die Karte wird ohne Knopfdruck erkannt
+  (abschaltbar über „Automatisch erkennen“; „Karte scannen“ funktioniert weiterhin)
+- Unter dem Status zeigt ein kleiner Streifen, **was die Texterkennung gerade sieht**
 - **Foto wählen**: alternativ ein Foto aus der Galerie oder Kamera-App (Karte formatfüllend)
 - **Namen eintippen** mit Vorschlägen, falls die Erkennung danebenliegt
 - Englische **und deutsche** Kartennamen werden erkannt
@@ -33,8 +35,20 @@ Die Kamera funktioniert im Browser nur über **HTTPS** – deshalb muss die App 
 
 ## Tipps für gute Scans
 - Karte flach hinlegen, gleichmäßiges Licht, keine Spiegelung auf dem Namen
-- Handy so halten, dass der Name den gestrichelten Balken ausfüllt
+- Handy so halten, dass der Name im gestrichelten Balken liegt – ein wenig Verrutschen ist kein Problem
+- **Unscharf?** Handys stellen sehr nah oft nicht scharf. Etwas weiter weg halten und mit dem
+  **Zoom-Regler** (Android) nachziehen. Tippen aufs Kamerabild löst den Fokus neu aus.
 - Bei Android gibt es den Button „Licht“ (Taschenlampe)
+- Zeigt der Vorschau-Streifen nur Kleckse, ist das Bild zu unscharf oder zu dunkel
+
+## So funktioniert die Erkennung
+1. Der Namensbalken wird ausgeschnitten, Lichtverlauf und farbiger Hintergrund werden ausgeglichen,
+   helle Schrift auf dunklem Rahmen wird automatisch erkannt, Rahmenlinien werden entfernt.
+2. Tesseract liest die Zeile (nur Buchstaben erlaubt).
+3. Der gelesene Text wird mit allen ~35 000 englischen Kartennamen verglichen (einmal geladen, ca. 0,7 MB,
+   eine Woche zwischengespeichert). Lesefehler wie „Llanowar Elvcs“ oder Reste der Manasymbole stören so kaum.
+4. Im Automatikmodus muss derselbe Name zweimal gelesen werden (oder einmal sehr eindeutig), bevor die Karte erscheint.
+5. Deutsche Namen werden über die Scryfall-Suche gefunden; der deutsche Druck wird dann vorausgewählt.
 
 ## Wichtig: Datensicherung
 Die Sammlung liegt **nur lokal im Browser des Handys**. Browserdaten löschen oder

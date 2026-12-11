@@ -80,3 +80,10 @@ input[type=search],select,input[type=number]{width:100%;min-height:44px;font-siz
 .report{margin-top:12px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:12px 14px;font-size:14px}
 .report ul{margin:6px 0 0;padding-left:18px;color:var(--mute);max-height:180px;overflow:auto}
 @media (max-width:420px){.rtop{grid-template-columns:minmax(0,1fr)}.rtop img{max-width:220px;margin:0 auto}.stats b{font-size:17px}}
+.camopts{margin-top:8px;justify-content:space-between}
+.camopts .check{margin-top:0}
+.zoom{display:flex;align-items:center;gap:8px;font-size:14px;color:var(--mute);flex:1;max-width:220px}
+.zoom input{flex:1;accent-color:var(--gold)}
+.zoom[hidden]{display:none}
+.peek{display:block;max-width:100%;height:34px;margin:-4px 0 8px;border-radius:6px;opacity:.85}
+.peek[hidden]{display:none}
